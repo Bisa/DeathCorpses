@@ -12,13 +12,30 @@ namespace DeathCorpses
 {
     public class Loader : ModSystem
     {
+        // Assemblies loaded with Assembly.Load(byte[]) can never be unloaded, so the impl is loaded
+        // once per side and reused by later world sessions instead of adding a copy per session.
+        // Server and client each keep their own copy: in singleplayer both run in one process, and
+        // ModSystemRegistry is static per copy, so sharing one copy would mix the two sides' systems.
+        private static readonly Dictionary<EnumAppSide, Assembly> ImplBySide = new();
+        private static readonly object ImplLock = new();
+
         private List<ModSystem> _systems = [];
+        private MethodInfo? _clearRegistry;
 
         public override double ExecuteOrder() => 0.00001;
 
         public override void StartPre(ICoreAPI api)
         {
-            var implAssembly = LoadImpl();
+            Assembly implAssembly;
+            lock (ImplLock)
+            {
+                if (!ImplBySide.TryGetValue(api.Side, out var cached))
+                {
+                    cached = LoadImpl();
+                    ImplBySide[api.Side] = cached;
+                }
+                implAssembly = cached;
+            }
             _systems = CreateSystems(implAssembly, api);
             foreach (var s in _systems) s.StartPre(api);
         }
@@ -51,6 +68,11 @@ namespace DeathCorpses
         public override void Dispose()
         {
             foreach (var s in _systems) s.Dispose();
+
+            // The static registry outlives the session. Leaving this session's systems in it would
+            // keep them, and through their api references the whole closed world, in memory.
+            _clearRegistry?.Invoke(null, null);
+            _systems.Clear();
         }
 
         private Assembly LoadImpl()
@@ -119,6 +141,7 @@ namespace DeathCorpses
             // Locate the impl's registry so impl systems can look each other up
             var registryType = assembly.GetType("DeathCorpses.ModSystemRegistry");
             var registerMethod = registryType?.GetMethod("Register", BindingFlags.Public | BindingFlags.Static);
+            _clearRegistry = registryType?.GetMethod("Clear", BindingFlags.Public | BindingFlags.Static);
 
             // Use GetTypes() (not GetExportedTypes()) so internal ModSystem subclasses are found.
             // Internal visibility prevents VS from double-instantiating them when it scans the AppDomain.

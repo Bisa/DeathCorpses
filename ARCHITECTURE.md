@@ -148,6 +148,8 @@ The Loader exists because VS 1.22 moved to .NET 10 while VS 1.21 uses .NET 8. A 
 
 **Lifecycle delegation:** The Loader forwards all VS lifecycle calls to impl systems: `StartPre`, `Start`, `StartServerSide`, `StartClientSide`, `AssetsLoaded`, `AssetsFinalize`, `Dispose`.
 
+**Impl assembly lifetime:** An assembly loaded with `Assembly.Load(byte[])` can never be unloaded, so the Loader loads the impl once per side (`EnumAppSide`) per process and caches it in a static dictionary. Later world sessions (leaving and rejoining a world without restarting the game) reuse that copy. Each side keeps its own copy because singleplayer runs server and client in one process and `ModSystemRegistry` is static per copy. On `Dispose`, after forwarding to the impl systems, the Loader calls `ModSystemRegistry.Clear()` (via reflection) so the closed session's systems, and through their API references the whole closed world, are not kept alive by the static registry.
+
 ### Critical Constraints
 
 > **Violating any of these causes hard-to-diagnose failures:**
@@ -159,6 +161,8 @@ The Loader exists because VS 1.22 moved to .NET 10 while VS 1.21 uses .NET 8. A 
 > 3. Impl systems **must** use `ModSystemRegistry.Get<T>()`, never `api.ModLoader.GetModSystem<T>()` — VS does not track dynamically loaded systems.
 >
 > 4. `Loader.csproj` **must** target net8.0 only — net8 assemblies run on both .NET 8 and .NET 10 runtimes.
+>
+> 5. Impl code **must not** keep session objects (APIs, worlds, systems, entities) in static fields other than `ModSystemRegistry`, which the Loader clears on `Dispose`. The impl assembly is reused across world sessions and never unloaded, so any other static reference keeps a closed world in memory.
 
 ## Startup Sequence
 
@@ -168,6 +172,7 @@ VS discovers deathcorpses.dll
 
 Loader.StartPre()
   → LoadImpl() — detects Environment.Version.Major, loads correct assembly
+    (first session per side only; later sessions reuse the cached copy)
   → CreateSystems() — finds internal ModSystem subclasses, registers in ModSystemRegistry
   → forwards StartPre() to each impl system
 
